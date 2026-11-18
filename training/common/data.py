@@ -88,31 +88,6 @@ def pair_image_mask_paths(
     return pairs
 
 
-def split_pairs(
-    pairs: Sequence[ImageMaskPair],
-    *,
-    val_split: float,
-    seed: int,
-) -> tuple[list[ImageMaskPair], list[ImageMaskPair]]:
-    if len(pairs) < 2:
-        raise ValueError("At least two image/mask pairs are needed to create a validation split.")
-    if not 0.0 < float(val_split) < 1.0:
-        raise ValueError("val_split must be between 0 and 1 when no val dirs are used.")
-
-    n_items = len(pairs)
-    n_val = max(1, int(round(n_items * float(val_split))))
-    n_val = min(n_val, n_items - 1)
-
-    rng = np.random.default_rng(seed)
-    indices = np.arange(n_items)
-    rng.shuffle(indices)
-
-    val_idx = set(indices[:n_val].tolist())
-    train_pairs = [pair for idx, pair in enumerate(pairs) if idx not in val_idx]
-    val_pairs = [pair for idx, pair in enumerate(pairs) if idx in val_idx]
-    return train_pairs, val_pairs
-
-
 def load_gray_float01(path: str | Path) -> np.ndarray:
     path = Path(path)
     image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)

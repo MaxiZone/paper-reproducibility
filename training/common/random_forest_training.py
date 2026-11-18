@@ -353,9 +353,9 @@ def train_main(argv: Optional[Sequence[str]] = None) -> int:
         verbose=1,
     )
 
-    print("Modelo: random_forest_pixel")
-    print(f"Train: {len(train_pairs)} imagenes | Val: {len(val_pairs)} imagenes")
-    print(f"Matriz RF: X={x_train.shape} | foreground={float(y_train.mean()):.4f}")
+    print("Model: random_forest_pixel")
+    print(f"Train: {len(train_pairs)} images | Val: {len(val_pairs)} images")
+    print(f"RF matrix: X={x_train.shape} | foreground={float(y_train.mean()):.4f}")
     model.fit(x_train, y_train)
 
     val_metrics = evaluate_random_forest(
@@ -400,7 +400,8 @@ def train_main(argv: Optional[Sequence[str]] = None) -> int:
         )
         print(
             f"F2 tuned={val_metrics['val_f2_tuned']:.4f} | threshold={payload['threshold']:.2f} | "
-            f"recall={val_metrics['val_tuned_recall']:.4f} | precision={val_metrics['val_tuned_precision']:.4f}"
+            f"recall={val_metrics['val_tuned_recall']:.4f} | "
+            f"precision={val_metrics['val_tuned_precision']:.4f}"
         )
 
     metrics_path = args.output_dir / "metrics.json"
@@ -421,5 +422,5 @@ def train_main(argv: Optional[Sequence[str]] = None) -> int:
         encoding="utf-8",
     )
 
-    print(f"  -> Guardado modelo en: {model_path}")
+    print(f"  -> Model saved to: {model_path}")
     return 0

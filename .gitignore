@@ -10,9 +10,16 @@ Thumbs.db
 *.pth
 *.pt
 *.ckpt
-data/raw/
-data/processed/
+# Datasets are not published yet: never commit images or masks.
+data/
+*.tif
+*.tiff
+*.png
+*.jpg
+*.jpeg
+*.bmp
 outputs/
+results/
 logs/
 *.log
 *.joblib

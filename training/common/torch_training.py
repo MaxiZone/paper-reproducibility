@@ -1,3 +1,5 @@
+"""Training loop shared by the six neural models of the paper."""
+
 from __future__ import annotations
 
 import argparse
@@ -22,6 +24,7 @@ from .data import (
     normalize_extensions,
     pair_image_mask_paths,
 )
+from .losses import build_loss, valid_pixel_weights
 from .torch_models import ModelSpec, build_model, parse_optional_string, set_encoder_trainable
 from .metrics import BinaryThresholdSweep, DEFAULT_THRESHOLD_GRID, binary_confusion_metrics
 
@@ -159,81 +162,6 @@ def collate_pad_to_multiple(batch, *, multiple: int = 32):
     )
 
 
-def valid_pixel_weights(targets: torch.Tensor, valid_mask: Optional[torch.Tensor]) -> torch.Tensor:
-    return (
-        torch.ones_like(targets, dtype=torch.float32) if valid_mask is None else valid_mask.float()
-    )
-
-
-def masked_bce(logits: torch.Tensor, targets: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
-    # Reduce in float32, including under autocast, and give each image equal weight.
-    values = F.binary_cross_entropy_with_logits(logits.float(), targets.float(), reduction="none")
-    numerator = (values * weights).flatten(start_dim=1).sum(dim=1)
-    denominator = weights.flatten(start_dim=1).sum(dim=1).clamp_min(1.0)
-    return (numerator / denominator).mean()
-
-
-class TverskyLoss(nn.Module):
-    def __init__(
-        self,
-        *,
-        alpha: float = 0.3,
-        beta: float = 0.7,
-        gamma: float = 1.0,
-        eps: float = 1e-7,
-    ) -> None:
-        super().__init__()
-        self.alpha = float(alpha)
-        self.beta = float(beta)
-        self.gamma = float(gamma)
-        self.eps = float(eps)
-
-    def forward(
-        self, logits: torch.Tensor, targets: torch.Tensor, valid_mask: Optional[torch.Tensor] = None
-    ) -> torch.Tensor:
-        weights = valid_pixel_weights(targets, valid_mask)
-        probs_f = (torch.sigmoid(logits.float()) * weights).flatten(start_dim=1)
-        targets_f = (targets.float() * weights).flatten(start_dim=1)
-
-        tp = (probs_f * targets_f).sum(dim=1)
-        fp = (probs_f * (1.0 - targets_f)).sum(dim=1)
-        fn = ((1.0 - probs_f) * targets_f).sum(dim=1)
-
-        score = (tp + self.eps) / (tp + self.alpha * fp + self.beta * fn + self.eps)
-        loss = 1.0 - score
-        if self.gamma != 1.0:
-            loss = torch.pow(loss, self.gamma)
-        return loss.mean()
-
-
-class BCETverskyLoss(nn.Module):
-    def __init__(
-        self, *, alpha: float, beta: float, gamma: float, bce_weight: float, tversky_weight: float
-    ) -> None:
-        super().__init__()
-        self.tversky = TverskyLoss(alpha=alpha, beta=beta, gamma=gamma)
-        self.bce_weight = float(bce_weight)
-        self.tversky_weight = float(tversky_weight)
-
-    def forward(
-        self, logits: torch.Tensor, targets: torch.Tensor, valid_mask: Optional[torch.Tensor] = None
-    ) -> torch.Tensor:
-        weights = valid_pixel_weights(targets, valid_mask)
-        return self.bce_weight * masked_bce(
-            logits, targets, weights
-        ) + self.tversky_weight * self.tversky(logits, targets, valid_mask)
-
-
-def build_loss(args: argparse.Namespace) -> nn.Module:
-    return BCETverskyLoss(
-        alpha=args.tversky_alpha,
-        beta=args.tversky_beta,
-        gamma=args.tversky_gamma,
-        bce_weight=args.bce_weight,
-        tversky_weight=args.tversky_weight,
-    )
-
-
 @torch.inference_mode()
 def dice_iou_from_logits(
     logits: torch.Tensor,
@@ -308,11 +236,6 @@ def validate_train_args(args: argparse.Namespace) -> None:
         raise ValueError("--decoder-segmentation-channels must be positive.")
     if args.batch_size <= 0 or args.epochs <= 0 or args.frozen_epochs < 0:
         raise ValueError("Batch size and epochs must be positive; frozen epochs must be >= 0.")
-    min_selection = int(getattr(args, "min_epoch_for_f2_selection", 1))
-    if not 1 <= min_selection <= args.epochs:
-        raise ValueError("--min-epoch-for-f2-selection must be between 1 and --epochs.")
-    if min_selection > 1 and args.early_stopping_monitor not in {"val_f2", "val_f2_tuned"}:
-        raise ValueError("Delayed F2 selection requires an F2 early-stopping monitor.")
     if args.bce_weight < 0 or args.tversky_weight < 0 or args.bce_weight + args.tversky_weight <= 0:
         raise ValueError("Loss weights must be nonnegative with a positive sum.")
     if args.lr_scheduler == "plateau":
@@ -451,13 +374,6 @@ def build_parser(spec: ModelSpec) -> argparse.ArgumentParser:
     )
     parser.add_argument("--min-epochs-before-stop", type=int, default=20)
     parser.add_argument(
-        "--min-epoch-for-f2-selection",
-        type=int,
-        default=1,
-        help="First eligible F2 checkpoint epoch (inclusive). Earlier F2 values do not "
-        "set the selection/early-stopping baseline or feed the scheduler. Default 1 preserves prior behavior.",
-    )
-    parser.add_argument(
         "--lr-scheduler",
         choices=("none", "plateau"),
         default="plateau",
@@ -477,7 +393,7 @@ def build_parser(spec: ModelSpec) -> argparse.ArgumentParser:
     parser.add_argument("--aug-noise-p", type=float, default=0.2)
     parser.add_argument("--aug-noise-std", type=float, default=0.02)
     parser.add_argument("--aug-blur-p", type=float, default=0.15)
-    parser.set_defaults(loss="bce_tversky", checkpoint_optimizer_state=False)
+    parser.set_defaults(loss="bce_tversky")
     return parser
 
 
@@ -686,13 +602,11 @@ def _save_checkpoint(
     path: Path,
     *,
     model: nn.Module,
-    optimizer: torch.optim.Optimizer,
     spec: ModelSpec,
     args: argparse.Namespace,
     epoch: int,
     best_val_iou: float,
     metrics: dict[str, float],
-    scheduler: Optional[torch.optim.lr_scheduler.ReduceLROnPlateau] = None,
     decision_threshold: Optional[float] = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -801,31 +715,28 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
     best_path = args.output_dir / f"best_{spec.name}.pth"
     best_f2_path = args.output_dir / f"best_f2_{spec.name}.pth"
 
-    print(f"Modelo: {spec.name}")
+    print(f"Model: {spec.name}")
     print(f"Device: {device} | amp={amp_enabled}")
     print(
-        f"Loss: {args.loss} | alpha={args.tversky_alpha} beta={args.tversky_beta} gamma={args.tversky_gamma}"
+        f"Loss: {args.loss} | alpha={args.tversky_alpha} beta={args.tversky_beta} "
+        f"gamma={args.tversky_gamma}"
     )
-    print(f"Train: {len(train_ds)} imagenes | Val: {len(val_ds)} imagenes")
+    print(f"Train: {len(train_ds)} images | Val: {len(val_ds)} images")
     print(
         f"Train drop_last=True: {len(train_ds) // args.batch_size * args.batch_size} images/epoch "
         f"({len(train_ds) % args.batch_size} omitted after shuffling) | Validation drop_last=False"
     )
     print(
-        f"Parameters: {sum(p.numel() for p in model.parameters()):,} | AdamW weight_decay={args.weight_decay}"
+        f"Parameters: {sum(p.numel() for p in model.parameters()):,} | "
+        f"AdamW weight_decay={args.weight_decay}"
     )
     print(f"Encoder LR factor: {args.encoder_lr_factor} | padding excluded from loss and metrics")
     if args.tune_threshold:
         print(f"Threshold selection: validation F2 over {len(args.threshold_grid)} thresholds")
     if frozen_encoder:
-        print(f"Encoder congelado durante {args.frozen_epochs} epocas")
+        print(f"Encoder frozen for {args.frozen_epochs} epochs")
     if args.augment:
         print("Augmentations: enabled")
-    if args.min_epoch_for_f2_selection > 1:
-        print(
-            f"F2 selection and patience baseline start at epoch {args.min_epoch_for_f2_selection}; "
-            "earlier metrics are diagnostic only"
-        )
 
     for epoch in range(1, int(args.epochs) + 1):
         if frozen_encoder and epoch == int(args.frozen_epochs) + 1:
@@ -834,7 +745,7 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
                 args, model, base_lr=float(args.lr) * float(args.unfrozen_lr_factor)
             )
             scheduler = build_scheduler(args, optimizer)
-            print("Encoder descongelado")
+            print("Encoder unfrozen")
 
         lr_before = current_lr(optimizer)
         train_loss = _train_one_epoch(
@@ -860,9 +771,7 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
         f2_value = float(
             val_metrics["val_f2_tuned"] if args.tune_threshold else val_metrics["val_f2"]
         )
-        f2_eligible = epoch >= args.min_epoch_for_f2_selection
-
-        if scheduler is not None and f2_eligible and epoch >= int(args.min_epochs_before_stop):
+        if scheduler is not None and epoch >= int(args.min_epochs_before_stop):
             scheduler.step(monitor_value)
 
         lr_after = current_lr(optimizer)
@@ -886,8 +795,7 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
             "train_loss": train_loss,
             **val_metrics,
             "best_val_iou": max(best_val_iou, val_metrics["val_iou"]),
-            "best_val_f2": max(best_f2, f2_value) if f2_eligible else None,
-            "f2_selection_eligible": f2_eligible,
+            "best_val_f2": max(best_f2, f2_value),
             "no_improve_epochs": no_improve_epochs,
         }
         _append_history(history_path, row)
@@ -905,13 +813,14 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
         if args.tune_threshold:
             print(
                 f"  F2 tuned={f2_value:.4f} | threshold={val_metrics['val_f2_threshold']:.2f} | "
-                f"recall={val_metrics['val_tuned_recall']:.4f} | precision={val_metrics['val_tuned_precision']:.4f}"
+                f"recall={val_metrics['val_tuned_recall']:.4f} | "
+                f"precision={val_metrics['val_tuned_precision']:.4f}"
             )
         if lr_reduced:
-            print(f"  -> LR reducido: {lr_before:.2e} -> {lr_after:.2e}")
+            print(f"  -> LR reduced: {lr_before:.2e} -> {lr_after:.2e}")
 
         improved_iou = val_metrics["val_iou"] > best_val_iou + args.early_stopping_min_delta
-        improved_f2 = f2_eligible and f2_value > best_f2 + args.early_stopping_min_delta
+        improved_f2 = f2_value > best_f2 + args.early_stopping_min_delta
         if improved_iou:
             best_val_iou = float(val_metrics["val_iou"])
         if improved_f2:
@@ -921,7 +830,6 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
             _save_checkpoint(
                 path,
                 model=model,
-                optimizer=optimizer,
                 spec=spec,
                 args=args,
                 epoch=epoch,
@@ -939,7 +847,6 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
                 "f2": best_f2,
                 "threshold": threshold,
                 "threshold_grid": args.threshold_grid if args.tune_threshold else [args.threshold],
-                "min_epoch_for_f2_selection": args.min_epoch_for_f2_selection,
                 "metrics": val_metrics,
             }
             (args.output_dir / "selection_f2.json").write_text(
@@ -948,9 +855,7 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
         if args.save_checkpoints and args.checkpoint_policy == "comparison" and improved_iou:
             save(best_path)
 
-        if not f2_eligible:
-            no_improve_epochs = 0
-        elif monitor_value > best_monitor_score + args.early_stopping_min_delta:
+        if monitor_value > best_monitor_score + args.early_stopping_min_delta:
             best_monitor_score = monitor_value
             no_improve_epochs = 0
         else:
@@ -958,13 +863,12 @@ def train_main(spec: ModelSpec, argv: Optional[Sequence[str]] = None) -> int:
 
         if (
             int(args.early_stopping_patience) > 0
-            and f2_eligible
             and epoch >= int(args.min_epochs_before_stop)
             and no_improve_epochs >= int(args.early_stopping_patience)
         ):
             print(
-                "Early stopping activado: "
-                f"{no_improve_epochs} epocas sin mejora en {args.early_stopping_monitor}."
+                "Early stopping: "
+                f"{no_improve_epochs} epochs without improvement in {args.early_stopping_monitor}."
             )
             break
 

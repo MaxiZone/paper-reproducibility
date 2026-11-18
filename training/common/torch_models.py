@@ -43,8 +43,7 @@ def build_model(spec: ModelSpec, *, encoder_weights: Optional[str] = None) -> nn
     except ImportError as exc:
         raise ImportError(
             "segmentation_models_pytorch is required for this model. "
-            "Install the dependencies from training/requirements_publication.txt "
-            "in the training environment."
+            "Install the dependencies with `pip install -r requirements.txt`."
         ) from exc
 
     smp_classes = {

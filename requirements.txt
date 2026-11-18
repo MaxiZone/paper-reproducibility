@@ -1,4 +1,4 @@
-# Direct dependency versions from the comparison experiment.
+# Versions used for the paper experiments (Python 3.11, CUDA GPU).
 torch==2.8.0
 torchvision==0.23.0
 segmentation-models-pytorch==0.5.0
@@ -9,4 +9,3 @@ scikit-learn==1.6.1
 scipy==1.15.3
 joblib==1.5.1
 pandas==2.3.2
-tqdm==4.67.1
